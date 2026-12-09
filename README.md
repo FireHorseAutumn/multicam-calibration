@@ -74,6 +74,17 @@ vendored header directly.
 - `tests/`: synthetic-data end-to-end calibration check
 - `data/`: TUM RGB-D fetch, synthetic scene generator
 
+## Future directions / restart
+
+- **Activation:** start CV-8 only when Ian supplies the corner-cache JSON
+  schema; do not invent it. C2-C4 each require separate explicit activation.
+- **Next artifact:** CV-8 `input_adapter.hpp` plus corner-cache JSON support,
+  followed by Huber-outlier, degenerate-geometry, and coverage robustness
+  tests.
+- **First gate:** keep the existing synthetic end-to-end test and full CTest
+  suite green; add the robustness gates before claiming noisy or degenerate
+  input coverage.
+
 ## Deeper reading
 
 - `docs/RUNGS.md`: the full record: all four components, the data-model
