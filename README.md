@@ -1,59 +1,37 @@
-# multicam-calibration (C1 to C4, Stage B: the pipeline as library)
+# multicam-calibration
 
-Vendor-independent multi-camera calibration core, built around the Tier 1
-kernels (batched-tiny-linalg, gpu-bundle-adjustment). Synthetic/BAL/TUM-driven.
-No vendor SDK anywhere: no ZED SDK, no SVO formats, no vendor serials. The
-input-adapter interface (image dir / ROS bag / TUM / synthetic) replaces the
-whole vendor seam.
+Multi-camera geometry only works if the cameras agree about where they are and how they project the world. Calibration estimates each camera's lens and sensor parameters, called intrinsics, and its position and orientation relative to the rig, called extrinsics.
 
-## Status
+This repository implements that calibration path without a camera-vendor SDK. It includes a ChArUco board detector, Zhang initialization for intrinsics, Levenberg-Marquardt bundle adjustment, and COLMAP export. A ChArUco board combines chessboard corners with coded markers so correspondences remain identifiable in images.
 
-- C1 calibration core complete end to end: own ChArUco detector, Zhang + LM
-  intrinsics, custom LM bundle adjustment (Schur, dense reduced camera
-  system), COLMAP export. ctest synthetic_e2e green with zero warnings.
-- Recorded on a Ryzen 9 8940HX + RTX 5060 Laptop, machine idle; g++-16 +
-  nvcc 13.2 (host g++-15).
+## Implemented and tested
 
-## Headline: the vendored btl A/B is a published loss
+- Corner and marker detection on synthetic frontal, tilted, close, and steep views.
+- Camera intrinsics initialization and multi-camera bundle adjustment.
+- Dense reduced-camera-system solves with Eigen, plus an optional CUDA path for the small board blocks.
+- Input-adapter interfaces and COLMAP export.
 
-Schur board-block solve (6x6 SPD, 25 rhs per system), median wall time,
-Eigen LDLT vs the vendored btl GPU kernels:
+On the synthetic detector suite, the detector recovered all **27/27 markers and 40/40 corners**, with maximum corner error near **0.9 pixels** against ground truth. Blank, noisy, occluded, garbled, and frame-clipped rejection cases are included separately.
 
-| systems | Eigen LDLT | btl GPU  | slowdown |
-|--------:|-----------:|---------:|---------:|
-|      14 |    11.1 us |   54.0 us |    4.85x |
-|     128 |   103.3 us |  335.5 us |    3.25x |
-|    1024 |   848.5 us | 1722.8 us |    2.03x |
+The zero-noise analytic projection test recovers known extrinsics to approximately `1e-14 m` and intrinsics to approximately `1e-11 px`. Those numbers validate the numerical pipeline on synthetic data; they are not expected accuracy on real cameras.
 
-Outcome: **Eigen stays the default**; btl is opt-in via
-`BAConfig::board_solve`. The GPU path loses at every tested scale: transfer
-+ host-side packing overhead dominates the N=6 kernels.
+## The GPU board solve is a measured loss
 
-## Key numbers
+The optional CUDA path reuses 6x6 Cholesky kernels from `batched-tiny-linalg`. It lost to Eigen LDLT at every tested number of independent board systems:
 
-- BA end-to-end (perturbed init, median): 2 cams x 14 frames, 1.40 ms Eigen
-  vs 1.93 ms btl; 4 cams x 120 frames, 20.17 ms vs 23.69 ms.
-- Correctness is equivalent across backends: same iteration counts, final
-  rms agrees to < 2e-15 px, adapter matches the Eigen reference to 1.1e-16.
-- Own ChArUco detector: full recall (27/27 markers, 40/40 corners) on
-  frontal, tilted, and close/steep synthetic views, max corner error ~0.9
-  px vs ground truth, clean rejection on blank/noise/occluded/garbled/
-  frame-clipped inputs.
-- Synthetic end-to-end: recovers known extrinsics to ~1e-14 m and
-  intrinsics to ~1e-11 px from analytically projected corners (zero noise).
+| Systems | Eigen LDLT | CUDA path | CUDA slowdown |
+|--:|--:|--:|--:|
+| 14 | 11.1 us | 54.0 us | 4.85x |
+| 128 | 103.3 us | 335.5 us | 3.25x |
+| 1,024 | 848.5 us | 1,722.8 us | 2.03x |
 
-## Honest limits
+Transfer and host-side packing dominate at this matrix size. **Eigen remains the default.** Both backends follow the same iteration counts, and final RMS agrees to better than `2e-15 px`.
 
-- The GPU solve path is a loss at every tested scale; the ratio trends
-  toward 1 at 1024 systems, so any crossover sits beyond realistic frame
-  counts for this pipeline. Published, not buried.
-- The synthetic e2e scope is the numeric pipeline only; detector coverage
-  lives in the renderer-driven detector tests.
-- C2 (ICP), C3 (plane-sweep MVS, which ships with its own negative result:
-  learned stereo beat classical SAD MVS 15x at wide baselines), and C4
-  (hand-eye AX=XB) are not yet implemented.
+The full end-to-end timings, including `20.17 ms` for Eigen versus `23.69 ms` for the CUDA path on four cameras and 120 frames, are in [docs/RUNGS.md](docs/RUNGS.md).
 
 ## Build and test
+
+Requires CMake, a CUDA toolchain, and Eigen3. The reused Cholesky header is vendored, so no sibling checkout or vendor SDK is needed.
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -61,32 +39,10 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Standalone: builds and runs with no sibling repos and no archive code. The
-one vendored header (`include/mcc/vendor/btl/cholesky.cuh`) is a
-byte-identical copy from batched-tiny-linalg, provenance in VENDORING.md;
-C1 code includes the adapter `include/mcc/batched_solve.hpp`, never the
-vendored header directly.
+CTest covers the synthetic end-to-end pipeline, detector, COLMAP export, and CUDA board solve. The vendored header's source commit and hash are in [VENDORING.md](VENDORING.md).
 
-## Repository layout
+## Scope and deeper documentation
 
-- `include/mcc/`: corner cache, extrinsics types, input-adapter interface
-- `src/`: adapters, calibration driver, ICP, MVS (.cu)
-- `tests/`: synthetic-data end-to-end calibration check
-- `data/`: TUM RGB-D fetch, synthetic scene generator
+The end-to-end accuracy claim is synthetic. ICP registration, plane-sweep multi-view stereo, and hand-eye calibration are not implemented. The repository does not read proprietary camera formats or manage device serial numbers.
 
-## Future directions / restart
-
-- **Activation:** start CV-8 only when Ian supplies the corner-cache JSON
-  schema; do not invent it. C2-C4 each require separate explicit activation.
-- **Next artifact:** CV-8 `input_adapter.hpp` plus corner-cache JSON support,
-  followed by Huber-outlier, degenerate-geometry, and coverage robustness
-  tests.
-- **First gate:** keep the existing synthetic end-to-end test and full CTest
-  suite green; add the robustness gates before claiming noisy or degenerate
-  input coverage.
-
-## Deeper reading
-
-- `docs/RUNGS.md`: the full record: all four components, the data-model
-  scars, both A/B tables verbatim, and the complete per-file status list.
-- `NOTES.md`: detector fix history.
+[docs/RUNGS.md](docs/RUNGS.md) preserves the full A/B tables, implementation history, and component boundaries. [NOTES.md](NOTES.md) records detector defects and fixes.
